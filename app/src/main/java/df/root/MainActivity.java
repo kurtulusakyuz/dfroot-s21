@@ -74,7 +74,7 @@ public class MainActivity extends AppCompatActivity implements IReporter {
             android.text.SpannableStringBuilder sb =
                     new android.text.SpannableStringBuilder("DFRoot for S21  ");
             int start = sb.length();
-            sb.append("(G991BXXSJHZC2)");
+            sb.append("(" + Build.VERSION.INCREMENTAL + ")");
             sb.setSpan(new android.text.style.RelativeSizeSpan(0.6f),
                     start, sb.length(),
                     android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
