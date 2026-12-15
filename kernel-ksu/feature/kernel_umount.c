@@ -75,11 +75,29 @@ static int ksu_mod_scan_actor(struct dir_context *ctx, const char *name,
 	return FILLDIR_STOP;
 }
 
+#define KSU_MOUNTLIST_PATH "/data/adb/mirror/.mounted"
+
+static bool ksu_mountlist_nonempty(void)
+{
+	struct path p;
+	bool nonempty = false;
+
+	if (kern_path(KSU_MOUNTLIST_PATH, 0, &p) == 0) {
+		if (d_inode(p.dentry) && i_size_read(d_inode(p.dentry)) > 0)
+			nonempty = true;
+		path_put(&p);
+	}
+	return nonempty;
+}
+
 static bool ksu_umount_scan_core(void)
 {
 	struct file *fp;
 	struct ksu_mod_scan_ctx mc;
 	bool found = false;
+
+	if (ksu_mountlist_nonempty())
+		return true;
 
 	fp = filp_open(KSU_MODULE_SCAN_DIR, O_RDONLY, 0);
 	if (IS_ERR(fp))
@@ -93,12 +111,16 @@ static bool ksu_umount_scan_core(void)
 	return found;
 }
 
+static void ksu_enforce_hide_init(void);
+static void ksu_enforce_hide_exit(void);
+
 void __init ksu_umount_scan_modules(void)
 {
 	if (ksu_umount_scan_core()) {
 		ksu_module_mounted = true;
-		pr_info("ksu umount: modules present, flag set\n");
+		pr_info("ksu umount: modules/mountlist present, flag set\n");
 	}
+	ksu_enforce_hide_init();
 }
 
 /* mrun bind listesi: umount hedefleri buradan okunur. Her satir
@@ -106,7 +128,6 @@ void __init ksu_umount_scan_modules(void)
  * ATLANIR: modulun sagladigi CA dosyalari rootsuz uygulamada da
  * gorunmeli (ornegin ag denetim uygulamasi sertifikasi).
  * Sleepable baglamda cagrilmalidir (task_work/init). */
-#define KSU_MOUNTLIST_PATH "/data/adb/mirror/.mounted"
 
 int ksu_umount_add_entry(const char *path, unsigned int flags)
 {
@@ -188,7 +209,7 @@ static void ksu_umount_sync_from_mountlist(void)
 		}
 		/* bos satir + cacerts (CA gorunurlugu) atla */
 		if (*line && !strstr(line, "cacerts"))
-			ksu_umount_add_entry(line, 0);
+			ksu_umount_add_entry(line, MNT_DETACH);
 		line = end ? end + 1 : NULL;
 	}
 	kfree(buf);
@@ -211,6 +232,98 @@ void ksu_umount_sync_state(void)
 #include "compat/mount_ns_54.h"
 
 static bool ksu_kernel_umount_enabled = true;
+/* Hide permissive /sys/fs/selinux/enforce from umounted/isolated apps
+ * via writable inode->i_fop (no kernel text patching). */
+static struct path ksu_enforce_path;
+static bool ksu_enforce_hooked;
+static const struct file_operations *orig_enforce_fop;
+static struct file_operations ksu_enforce_fop;
+
+static bool ksu_should_hide_enforce(void)
+{
+	uid_t uid;
+
+	if (!ksu_kernel_umount_enabled)
+		return false;
+	uid = current_uid().val;
+	if (!is_appuid(uid) && !is_isolated_process(uid))
+		return false;
+	return is_isolated_process(uid) || ksu_uid_should_umount(uid);
+}
+
+static noinline int __nocfi ksu_call_orig_enforce_open(struct inode *inode,
+						       struct file *filp)
+{
+	return orig_enforce_fop->open(inode, filp);
+}
+
+static noinline ssize_t __nocfi ksu_call_orig_enforce_read(struct file *filp,
+							   char __user *buf,
+							   size_t count,
+							   loff_t *ppos)
+{
+	return orig_enforce_fop->read(filp, buf, count, ppos);
+}
+
+static int ksu_enforce_open(struct inode *inode, struct file *filp)
+{
+	if (ksu_should_hide_enforce())
+		return -EACCES;
+	if (orig_enforce_fop && orig_enforce_fop->open)
+		return ksu_call_orig_enforce_open(inode, filp);
+	return 0;
+}
+
+static ssize_t ksu_enforce_read(struct file *filp, char __user *buf,
+				size_t count, loff_t *ppos)
+{
+	if (ksu_should_hide_enforce()) {
+		static const char one[] = "1";
+
+		return simple_read_from_buffer(buf, count, ppos, one, 1);
+	}
+	if (orig_enforce_fop && orig_enforce_fop->read)
+		return ksu_call_orig_enforce_read(filp, buf, count, ppos);
+	return -EINVAL;
+}
+
+static void ksu_enforce_hide_init(void)
+{
+	struct inode *inode;
+
+	if (ksu_enforce_hooked)
+		return;
+	if (kern_path("/sys/fs/selinux/enforce", 0, &ksu_enforce_path) != 0) {
+		pr_warn("ksu enforce_hide: lookup failed\n");
+		return;
+	}
+	inode = d_inode(ksu_enforce_path.dentry);
+	if (!inode || !inode->i_fop || !inode->i_fop->read) {
+		path_put(&ksu_enforce_path);
+		pr_warn("ksu enforce_hide: invalid inode/fop\n");
+		return;
+	}
+	orig_enforce_fop = inode->i_fop;
+	ksu_enforce_fop = *orig_enforce_fop;
+	ksu_enforce_fop.open = ksu_enforce_open;
+	ksu_enforce_fop.read = ksu_enforce_read;
+	smp_wmb();
+	WRITE_ONCE(inode->i_fop, &ksu_enforce_fop);
+	ksu_enforce_hooked = true;
+	pr_info("ksu enforce_hide: hooked /sys/fs/selinux/enforce i_fop\n");
+}
+
+static void ksu_enforce_hide_exit(void)
+{
+	if (!ksu_enforce_hooked)
+		return;
+	if (d_inode(ksu_enforce_path.dentry) && orig_enforce_fop)
+		WRITE_ONCE(d_inode(ksu_enforce_path.dentry)->i_fop,
+			   orig_enforce_fop);
+	synchronize_rcu();
+	path_put(&ksu_enforce_path);
+	ksu_enforce_hooked = false;
+}
 
 static int kernel_umount_feature_get(u64 *value)
 {
@@ -365,5 +478,6 @@ int ksu_umount_async(uid_t old_uid, uid_t new_uid)
 
 void __exit ksu_kernel_umount_exit(void)
 {
+    ksu_enforce_hide_exit();
     ksu_unregister_feature_handler(KSU_FEATURE_KERNEL_UMOUNT);
 }
