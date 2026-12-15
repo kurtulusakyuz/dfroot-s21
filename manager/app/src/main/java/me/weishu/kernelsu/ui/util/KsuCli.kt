@@ -216,12 +216,16 @@ fun flashModule(
 ): FlashResult {
     val resolver = ksuApp.contentResolver
     with(resolver.openInputStream(uri)) {
-        // o1s: cihazda calisan unzip yok (ziptool DEFEX-kurbanı).
-        // ZIP Java ile acilir, mrun install-dir ile kurulur.
-        val stageDir = File(ksuApp.cacheDir, "module_stage_${SystemClock.elapsedRealtime()}")
+        // Stage both raw zip (for SKIPUNZIP=1) and unpacked dir.
+        val ts = SystemClock.elapsedRealtime()
+        val stageDir = File(ksuApp.cacheDir, "module_stage_$ts")
+        val stageZip = File(ksuApp.cacheDir, "module_stage_$ts.zip")
         stageDir.mkdirs()
         try {
-            java.util.zip.ZipInputStream(this).use { zin ->
+            val input = this ?: return FlashResult(-1, "Unable to open module URI", false)
+            stageZip.outputStream().use { out -> input.copyTo(out) }
+            stageZip.setReadable(true, false)
+            java.util.zip.ZipInputStream(stageZip.inputStream()).use { zin ->
                 var e = zin.nextEntry
                 while (e != null) {
                     val out = File(stageDir, e.name)
@@ -239,12 +243,13 @@ fun flashModule(
                     e = zin.nextEntry
                 }
             }
-            val cmd = "module install-dir ${stageDir.absolutePath}"
+            val cmd = "module install-dir ${stageDir.absolutePath} ${stageZip.absolutePath}"
             val result = flashWithIO("${getKsuDaemonPath()} $cmd", onStdout, onStderr)
             Log.i("KernelSU", "install module $uri result: $result")
             return FlashResult(result)
         } finally {
             stageDir.deleteRecursively()
+            stageZip.delete()
         }
     }
 }

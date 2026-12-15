@@ -68,9 +68,8 @@ cmd_module_install() {
     else
         sh "$MRUN" install "$1" || return 1
     fi
-    # mount-one install-dir icinde yapilir; zip yolunda id bilinmedigi
-    # icin mounts yedek olarak kalir (ileride id parse edilebilir)
-    sh "$MRUN" mounts
+    # install/install-dir already runs mount-one <id>; avoid full mounts
+    # which would restart post-fs-data daemons and drop live zygote sockets.
 }
 
 cmd_module_toggle() {
