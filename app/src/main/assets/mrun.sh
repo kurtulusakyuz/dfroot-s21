@@ -311,6 +311,7 @@ sys_dst() {
 ensure_path_su() {
     [ -d /system_ext/bin ] || return 0
     [ -x /data/adb/ksu/bin/su ] || return 0
+    chmod 750 /data/adb /data/adb/ksu /data/adb/modules 2>/dev/null
     mdir="$MIRRORDIR/__pathsu/system_ext/bin"
     if [ ! -e "$mdir/.mrun" ]; then
         mkdir -p "$mdir" || return 0
@@ -328,6 +329,7 @@ ensure_path_su() {
     [ -f /data/adb/ksu/bin/ksud ] && {
         cp /data/adb/ksu/bin/ksud "$mdir"/ksud 2>/dev/null
         chmod 755 "$mdir"/ksud 2>/dev/null
+        ln -sf ksud "$mdir"/resetprop 2>/dev/null
     }
     grep -q " /system_ext/bin " /proc/mounts 2>/dev/null || \
         dobind "$mdir" "/system_ext/bin" "__pathsu"
@@ -702,6 +704,62 @@ case "$1" in
             echo "$_sw" > /proc/sys/vm/swappiness 2>/dev/null \
                 && log "restored vm.swappiness=$_sw"
         fi
+        # Peel any leaked tmpfs on /data/resource-cache before launching services.
+        _rc_n=0
+        while grep -q " /data/resource-cache .* tmpfs " /proc/self/mountinfo 2>/dev/null; do
+            umount -l /data/resource-cache 2>/dev/null || break
+            _rc_n=$((_rc_n + 1))
+            [ "$_rc_n" -ge 100 ] && break
+        done
+        [ "$_rc_n" -gt 0 ] && log "peeled $_rc_n leaked /data/resource-cache tmpfs"
+
+        # Apply bridge policy for Vector/LSPosed; launch Vector in an isolated
+        # rslave mount ns so its /data/resource-cache tmpfs never leaks to zygote64.
+        for lspm in zygisk_vector zygisk_lsposed; do
+            [ -d "$MODDIR/$lspm" ] || continue
+            [ -f "$MODDIR/$lspm/disable" ] || [ -f "$MODDIR/$lspm/remove" ] && continue
+            if [ -s /data/adb/ksu/lspd-bridge.sepolicy ] && [ -x /system_ext/bin/ksud ]; then
+                /system_ext/bin/ksud sepolicy apply /data/adb/ksu/lspd-bridge.sepolicy >/dev/null 2>&1 \
+                    || log "lspd sepolicy WARN"
+            fi
+            if [ "$lspm" = zygisk_vector ]; then
+                if [ -f "$MODDIR/$lspm/service.sh" ]; then
+                    sed -i 's|^unshare .*daemon.*|exit 0  # launched by mrun with rslave isolation|' \
+                        "$MODDIR/$lspm/service.sh" 2>/dev/null
+                fi
+                if ! pidof vectord >/dev/null 2>&1; then
+                    # Import zygote64 runtime env (sud invokes mrun with envp=NULL)
+                    # and move to the root cgroup so USB/adbd resets do not kill it.
+                    /system/bin/setsid /system/bin/unshare -m /system/bin/sh -c '
+                        echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+                        echo -1000 > /proc/self/oom_score_adj 2>/dev/null
+                        _zp=$(/system/bin/pidof zygote64 2>/dev/null | /system/bin/sed "s/ .*//")
+                        if [ -n "$_zp" ] && [ -r "/proc/$_zp/environ" ]; then
+                            _e=$(/system/bin/tr "\0" "\n" < "/proc/$_zp/environ")
+                            while IFS= read -r _kv; do
+                                case "$_kv" in ANDROID_SOCKET_*|"") continue ;; *=*) export "$_kv" ;; esac
+                            done <<EOF
+$_e
+EOF
+                        fi
+                        export PATH="/system_ext/bin:${PATH:-/system/bin:/vendor/bin}"
+                        /system_ext/bin/busybox mount --make-rslave / || exit 1
+                        cd "$1" || exit 1
+                        exec /system/bin/sh "$1/daemon" --system-server-max-retry=3
+                    ' _ "$MODDIR/$lspm" >/dev/null 2>&1 </dev/null &
+                    log "vectord started (isolated rslave ns, root cgroup)"
+                fi
+                break
+            else
+                if ! pidof lspd >/dev/null 2>&1 && ! pgrep -f "daemon [--]force" >/dev/null 2>&1; then
+                    setsid sh -c "echo -1000 > /proc/self/oom_score_adj 2>/dev/null; \
+while true; do $MODDIR/$lspm/daemon --force; sleep 1; done" \
+                        >/dev/null 2>&1 </dev/null &
+                    log "lspd supervisor started ($lspm, oom-protected)"
+                fi
+                break
+            fi
+        done
         each_module service.sh
         log "services elapsed $(( $(date +%s) - SRVT0 ))s"
         ;;
