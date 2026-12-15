@@ -483,6 +483,13 @@ case "$1" in
     services)
         log "stage services"
         SRVT0=$(date +%s)
+        # Restore vm.swappiness (writeback_limit=0 still blocks ZRAM bdev writes).
+        if [ "$(cat /proc/sys/vm/swappiness 2>/dev/null)" = "0" ]; then
+            _sw=$(/system/bin/getprop sys.sysctl.swappiness 2>/dev/null)
+            case "$_sw" in ''|*[!0-9]*|0) _sw=130 ;; esac
+            echo "$_sw" > /proc/sys/vm/swappiness 2>/dev/null \
+                && log "restored vm.swappiness=$_sw"
+        fi
         each_module service.sh
         log "services elapsed $(( $(date +%s) - SRVT0 ))s"
         ;;
