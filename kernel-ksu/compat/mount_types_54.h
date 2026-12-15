@@ -64,7 +64,7 @@ struct mount {
 	struct hlist_head mnt_stuck_children;
 };
 
-#ifdef CONFIG_KDP_NS
+#if defined(CONFIG_KDP_NS) || defined(CONFIG_FASTUH_KDP)
 struct kdp_mount {
 	struct mount mount;
 	struct vfsmount *mnt;

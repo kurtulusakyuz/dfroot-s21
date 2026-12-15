@@ -1,0 +1,8 @@
+# Allow LSPosed/Vector bridge registration and binder IPC under Samsung's
+# userspace servicemanager SELinux checks.
+permissive sec_system_init_shell
+permissive shell
+allow sec_system_init_shell default_android_service:service_manager { add find }
+allow shell default_android_service:service_manager { add find }
+allow system default_android_service:binder { call transfer }
+allow system_server default_android_service:binder { call transfer }

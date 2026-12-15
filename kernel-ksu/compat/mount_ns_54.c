@@ -47,10 +47,10 @@ static u64 *ksu_event;
 
 static struct mount *ksu_real_mount(struct vfsmount *mnt)
 {
-#ifdef CONFIG_KDP_NS
+#if defined(CONFIG_KDP_NS) || defined(CONFIG_FASTUH_KDP)
     return ((struct kdp_vfsmount *)mnt)->bp_mount;
 #else
-    return NULL;
+    return container_of(mnt, struct mount, mnt);
 #endif
 }
 
